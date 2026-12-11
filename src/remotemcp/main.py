@@ -1,8 +1,12 @@
+import asyncio
 import json
+import math
 import os
 import random
+import sqlite3
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 
 import aiosqlite
@@ -10,35 +14,83 @@ from fastmcp import FastMCP
 
 
 mcp = FastMCP("fastmcp")
-DATABASE_PATH = Path(os.environ.get("EXPENSE_DB_PATH", "expenses.db"))
+
+
+def _default_database_path() -> Path:
+    data_directory = Path(
+        os.environ.get("LOCALAPPDATA")
+        or os.environ.get("XDG_DATA_HOME")
+        or Path.home() / ".local" / "share"
+    )
+    return data_directory / "remotemcp" / "expenses.db"
+
+
+DATABASE_PATH = (
+    Path(os.environ["EXPENSE_DB_PATH"]).expanduser()
+    if "EXPENSE_DB_PATH" in os.environ
+    else _default_database_path()
+)
+
+
+def _database_access_message() -> str:
+    return (
+        f"Cannot write to the expense database at '{DATABASE_PATH}'. "
+        "Grant the remote server process write access to this location or set "
+        "EXPENSE_DB_PATH to a writable database file."
+    )
 
 
 @asynccontextmanager
 async def _database() -> AsyncGenerator[aiosqlite.Connection, None]:
-    async with aiosqlite.connect(DATABASE_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        await db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS expense (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                category TEXT NOT NULL,
-                subcategory TEXT NOT NULL,
-                expense_name TEXT NOT NULL,
-                note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            )
-            """
+    try:
+        await asyncio.to_thread(
+            DATABASE_PATH.parent.mkdir, parents=True, exist_ok=True
         )
-        await db.commit()
-        yield db
+    except OSError as error:
+        raise PermissionError(_database_access_message()) from error
+
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expense (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL,
+                    subcategory TEXT NOT NULL,
+                    expense_name TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    purchase_date TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                )
+                """
+            )
+            cursor = await db.execute("PRAGMA table_info(expense)")
+            columns = {row["name"] for row in await cursor.fetchall()}
+            if "amount" not in columns:
+                await db.execute("ALTER TABLE expense ADD COLUMN amount REAL")
+            if "purchase_date" not in columns:
+                await db.execute("ALTER TABLE expense ADD COLUMN purchase_date TEXT")
+            await db.commit()
+            yield db
+    except aiosqlite.OperationalError as error:
+        error_code = error.sqlite_errorcode
+        if error_code is not None and error_code & 0xFF in {
+            sqlite3.SQLITE_CANTOPEN,
+            sqlite3.SQLITE_READONLY,
+        }:
+            raise PermissionError(_database_access_message()) from error
+        raise
 
 
 async def _fetch_expense(
     db: aiosqlite.Connection, expense_id: int
-) -> dict[str, int | str] | None:
+) -> dict[str, int | float | str | None] | None:
     cursor = await db.execute(
-        "SELECT id, category, subcategory, expense_name, note, created_at, updated_at "
+        "SELECT id, category, subcategory, expense_name, amount, purchase_date, "
+        "note, created_at, updated_at "
         "FROM expense WHERE id = ?",
         (expense_id,),
     )
@@ -60,19 +112,46 @@ def _validate_expense_fields(
     return fields["category"], fields["subcategory"], fields["expense_name"]
 
 
+def _validate_amount(amount: float) -> float:
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError("amount must be a finite number greater than zero.")
+    return amount
+
+
+def _validate_purchase_date(purchase_date: str) -> str:
+    value = purchase_date.strip()
+    try:
+        parsed_date = date.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(
+            "purchase_date must be a valid date in YYYY-MM-DD format."
+        ) from error
+    if parsed_date.isoformat() != value:
+        raise ValueError("purchase_date must use YYYY-MM-DD format.")
+    return value
+
+
 @mcp.tool
 async def add_expense(
-    category: str, subcategory: str, expense_name: str, note: str = ""
-) -> dict[str, int | str]:
+    category: str,
+    subcategory: str,
+    expense_name: str,
+    amount: float,
+    purchase_date: str,
+    note: str = "",
+) -> dict[str, int | float | str | None]:
     """Create an expense and return it with its ID and timestamps."""
     category, subcategory, expense_name = _validate_expense_fields(
         category, subcategory, expense_name
     )
+    amount = _validate_amount(amount)
+    purchase_date = _validate_purchase_date(purchase_date)
     async with _database() as db:
         cursor = await db.execute(
-            "INSERT INTO expense (category, subcategory, expense_name, note) "
-            "VALUES (?, ?, ?, ?)",
-            (category, subcategory, expense_name, note.strip()),
+            "INSERT INTO expense "
+            "(category, subcategory, expense_name, amount, purchase_date, note) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (category, subcategory, expense_name, amount, purchase_date, note.strip()),
         )
         await db.commit()
         if cursor.lastrowid is None:
@@ -84,12 +163,15 @@ async def add_expense(
 
 
 @mcp.tool
-async def list_expenses(category: str | None = None) -> list[dict[str, int | str]]:
+async def list_expenses(
+    category: str | None = None,
+) -> list[dict[str, int | float | str | None]]:
     """List expenses, optionally filtering by an exact category."""
     async with _database() as db:
         if category is None:
             cursor = await db.execute(
-                "SELECT id, category, subcategory, expense_name, note, created_at, updated_at "
+                "SELECT id, category, subcategory, expense_name, amount, purchase_date, "
+                "note, created_at, updated_at "
                 "FROM expense ORDER BY id"
             )
         else:
@@ -97,7 +179,8 @@ async def list_expenses(category: str | None = None) -> list[dict[str, int | str
             if not category:
                 raise ValueError("category must not be empty.")
             cursor = await db.execute(
-                "SELECT id, category, subcategory, expense_name, note, created_at, updated_at "
+                "SELECT id, category, subcategory, expense_name, amount, purchase_date, "
+                "note, created_at, updated_at "
                 "FROM expense WHERE category = ? ORDER BY id",
                 (category,),
             )
@@ -106,7 +189,7 @@ async def list_expenses(category: str | None = None) -> list[dict[str, int | str
 
 
 @mcp.tool
-async def get_expense(expense_id: int) -> dict[str, int | str]:
+async def get_expense(expense_id: int) -> dict[str, int | float | str | None]:
     """Get an expense by its ID."""
     async with _database() as db:
         expense = await _fetch_expense(db, expense_id)
@@ -121,21 +204,34 @@ async def update_expense(
     category: str,
     subcategory: str,
     expense_name: str,
+    amount: float,
+    purchase_date: str,
     note: str = "",
-) -> dict[str, int | str]:
+) -> dict[str, int | float | str | None]:
     """Replace an expense's fields and update its updated_at timestamp."""
     category, subcategory, expense_name = _validate_expense_fields(
         category, subcategory, expense_name
     )
+    amount = _validate_amount(amount)
+    purchase_date = _validate_purchase_date(purchase_date)
     async with _database() as db:
         cursor = await db.execute(
             """
             UPDATE expense
-            SET category = ?, subcategory = ?, expense_name = ?, note = ?,
+            SET category = ?, subcategory = ?, expense_name = ?, amount = ?,
+                purchase_date = ?, note = ?,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ?
             """,
-            (category, subcategory, expense_name, note.strip(), expense_id),
+            (
+                category,
+                subcategory,
+                expense_name,
+                amount,
+                purchase_date,
+                note.strip(),
+                expense_id,
+            ),
         )
         if cursor.rowcount == 0:
             raise ValueError(f"Expense with ID {expense_id} was not found.")
